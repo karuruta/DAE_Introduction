@@ -1,11 +1,38 @@
--- Run once as the administrator in an isolated dvdrental copy.
+-- Run or rerun as a PostgreSQL superuser in an isolated dvdrental copy.
 -- Assumes the standard public.customer, public.rental and public.payment tables.
 -- Run the entire script. See Messages for PASS notices and actual SQLSTATE 42501 errors.
 -- Grants and policies are committed; test row changes are rolled back.
 BEGIN;
 
-CREATE ROLE rentaluser LOGIN INHERIT PASSWORD 'rentalpassword';
-CREATE ROLE rental NOLOGIN;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_policies
+        WHERE schemaname = 'public'
+          AND tablename IN ('rental', 'payment', 'rental_client_map')
+          AND NOT (
+              (tablename IN ('rental', 'payment') AND policyname = 'client_own_rows')
+              OR (tablename = 'rental' AND policyname IN ('staff_read_rental', 'staff_update_rental'))
+              OR (tablename = 'rental_client_map' AND policyname = 'client_own_mapping')
+          )
+    ) THEN
+        RAISE EXCEPTION 'Unexpected existing RLS policy. Review the lab database.';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rentaluser') THEN
+        CREATE ROLE rentaluser LOGIN INHERIT PASSWORD 'rentalpassword';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rental') THEN
+        CREATE ROLE rental NOLOGIN;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rental_client') THEN
+        CREATE ROLE rental_client NOLOGIN;
+    END IF;
+END $$;
+
+-- Restore the starting permissions before the denial test.
+REVOKE rental FROM rentaluser;
+REVOKE USAGE ON SCHEMA public FROM rentaluser;
+REVOKE SELECT ON public.customer FROM rentaluser;
 
 -- PUBLIC grants are inherited by all roles. Change these only in the lab copy.
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
@@ -80,6 +107,9 @@ BEGIN
 END $$;
 
 SAVEPOINT rental_write_tests;
+-- Needed when RLS is already enabled. Rollback removes this policy.
+CREATE POLICY staff_insert_test ON public.rental
+    FOR INSERT TO rental WITH CHECK (true);
 DO $$
 DECLARE
     sample public.rental%ROWTYPE;
@@ -106,6 +136,7 @@ BEGIN
     RESET ROLE;
 END $$;
 ROLLBACK TO SAVEPOINT rental_write_tests;
+RELEASE SAVEPOINT rental_write_tests;
 
 REVOKE INSERT ON public.rental FROM rental;
 SET LOCAL ROLE rentaluser;
@@ -118,14 +149,31 @@ BEGIN
     EXCEPTION WHEN insufficient_privilege THEN
         RAISE NOTICE 'PASS INSERT after REVOKE denied [%]: %', SQLSTATE, SQLERRM;
     END;
+    IF has_table_privilege('public.rental', 'INSERT') THEN
+        RAISE EXCEPTION 'The INSERT privilege was not removed';
+    END IF;
     IF NOT has_table_privilege('public.rental', 'UPDATE') THEN
         RAISE EXCEPTION 'UPDATE was unexpectedly lost';
     END IF;
 END $$;
 RESET ROLE;
 
--- Task 3: start with the lab's baseline: no pre-existing policies on these tables.
--- Stop rather than silently combining this exercise with other policies.
+-- Task 3: add a role-to-customer mapping and grant rental_client membership
+-- for each additional customer. The policies resolve the active role at query time.
+CREATE TABLE IF NOT EXISTS public.rental_client_map (
+    role_name name PRIMARY KEY,
+    customer_id integer NOT NULL REFERENCES public.customer(customer_id)
+);
+
+REVOKE ALL ON public.rental_client_map FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO rental_client;
+GRANT SELECT ON public.rental_client_map TO rental_client;
+ALTER TABLE public.rental_client_map ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS client_own_mapping ON public.rental_client_map;
+CREATE POLICY client_own_mapping ON public.rental_client_map
+    FOR SELECT TO rental_client USING (role_name = current_user);
+
 DO $$
 DECLARE
     chosen record;
@@ -134,11 +182,6 @@ DECLARE
     own_count bigint;
     other_count bigint;
 BEGIN
-    IF EXISTS (SELECT FROM pg_policies WHERE schemaname = 'public'
-               AND tablename IN ('rental', 'payment')) THEN
-        RAISE EXCEPTION 'Existing policies found. Review Task 1 before proceeding.';
-    END IF;
-
     SELECT c.customer_id, c.first_name, c.last_name INTO STRICT chosen
     FROM public.customer AS c
     WHERE EXISTS (SELECT FROM public.rental AS r WHERE r.customer_id = c.customer_id)
@@ -147,17 +190,39 @@ BEGIN
 
     client := 'client_' || regexp_replace(lower(chosen.first_name || '_' || chosen.last_name),
                                           '[^a-z0-9_]', '_', 'g');
-    EXECUTE format('CREATE ROLE %I NOLOGIN', client);
-    EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', client);
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = client) THEN
+        EXECUTE format('CREATE ROLE %I NOLOGIN INHERIT', client);
+    END IF;
+
+    INSERT INTO public.rental_client_map (role_name, customer_id)
+    VALUES (client::name, chosen.customer_id)
+    ON CONFLICT (role_name) DO NOTHING;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM public.rental_client_map AS m
+        WHERE m.role_name = client::name AND m.customer_id = chosen.customer_id
+    ) THEN
+        RAISE EXCEPTION 'Client role % is already mapped to a different customer', client;
+    END IF;
+
+    EXECUTE format('GRANT rental_client TO %I', client);
 
     FOREACH tbl IN ARRAY ARRAY['rental', 'payment'] LOOP
         EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', tbl);
-        EXECUTE format('GRANT SELECT ON public.%I TO %I', tbl, client);
-        EXECUTE format('CREATE POLICY client_own_rows ON public.%I FOR SELECT TO %I USING (customer_id = %L)',
-                       tbl, client, chosen.customer_id);
+        EXECUTE format('GRANT SELECT ON public.%I TO rental_client', tbl);
+        EXECUTE format('DROP POLICY IF EXISTS client_own_rows ON public.%I', tbl);
+        EXECUTE format(
+            'CREATE POLICY client_own_rows ON public.%I FOR SELECT TO rental_client
+             USING (customer_id IN (
+                 SELECT m.customer_id
+                 FROM public.rental_client_map AS m
+                 WHERE m.role_name = current_user
+             ))', tbl);
     END LOOP;
 
     -- Preserve staff UPDATE and the rental_id read required by its WHERE clause.
+    DROP POLICY IF EXISTS staff_read_rental ON public.rental;
+    DROP POLICY IF EXISTS staff_update_rental ON public.rental;
     CREATE POLICY staff_read_rental ON public.rental FOR SELECT TO rental USING (true);
     CREATE POLICY staff_update_rental ON public.rental FOR UPDATE TO rental
         USING (true) WITH CHECK (true);
@@ -171,7 +236,7 @@ BEGIN
     FOREACH tbl IN ARRAY ARRAY['rental', 'payment'] LOOP
         EXECUTE format('SELECT count(*) FROM public.%I WHERE customer_id = $1', tbl)
             INTO own_count USING chosen.customer_id;
-        EXECUTE format('SELECT count(*) FROM public.%I WHERE customer_id <> $1', tbl)
+        EXECUTE format('SELECT count(*) FROM public.%I WHERE customer_id IS DISTINCT FROM $1', tbl)
             INTO other_count USING chosen.customer_id;
         IF own_count = 0 OR other_count <> 0 THEN
             RAISE EXCEPTION 'RLS failed for %: own %, other %', tbl, own_count, other_count;
