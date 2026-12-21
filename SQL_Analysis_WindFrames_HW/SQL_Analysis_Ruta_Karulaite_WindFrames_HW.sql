@@ -40,82 +40,82 @@ SELECT yc.country_region,
        yc.calendar_year,
        ch.channel_desc,
        ROUND(yc.amount_sold, 2) AS "AMOUNT_SOLD",
-       ROUND(yc.channel_pct, 2) AS "% BY CHANNELS",
-       ROUND(yc.prior_channel_pct, 2) AS "% PREVIOUS PERIOD",
-       ROUND(yc.channel_pct - yc.prior_channel_pct, 2) AS "% DIFF"
+       ROUND(yc.channel_pct, 2) || '%' AS "% BY CHANNELS",
+       ROUND(yc.prior_channel_pct, 2) || '%' AS "% PREVIOUS PERIOD",
+       ROUND(yc.channel_pct - yc.prior_channel_pct, 2) || '%' AS "% DIFF"
 FROM year_comparison AS yc
 JOIN sh.channels AS ch ON ch.channel_id = yc.channel_id
 WHERE yc.calendar_year BETWEEN 1999 AND 2001
 ORDER BY yc.country_region, yc.calendar_year, ch.channel_desc;
 
--- Task 2. Daily sales for ISO weeks 49 through 51 of 1999.
--- Use a complete calendar so each ROWS offset represents one calendar day.
--- Zero-fill dates without sales. Include two extra days on both sides before
--- calculating the centered averages, then hide those days in the final output.
+-- Task 2. Daily sales for calendar weeks 49 through 51 of 1999.
+-- Keep calendar days in the window, but let AVG skip days without sales.
+-- Include two extra days on each side before calculating the averages.
 WITH report_bounds AS (
-    SELECT DATE '1999-12-06' AS first_day,  -- Monday of ISO week 49
-           DATE '1999-12-27' AS end_day     -- exclusive; Monday of ISO week 52
-),
-calendar_days AS (
-    SELECT b.first_day + offsets.day_offset AS sales_day
-    FROM report_bounds AS b
-    CROSS JOIN LATERAL GENERATE_SERIES(
-        -2, b.end_day - b.first_day + 1
-    ) AS offsets(day_offset)
+    SELECT MIN(t.time_id) AS first_day,
+           MAX(t.time_id) AS last_day
+    FROM sh.times AS t
+    WHERE t.calendar_year = 1999
+      AND t.calendar_week_number BETWEEN 49 AND 51
 ),
 daily_sales AS (
-    SELECT s.time_id::date AS sales_day,
+    SELECT s.time_id,
            SUM(s.amount_sold::numeric) AS amount_sold
     FROM sh.sales AS s
     CROSS JOIN report_bounds AS b
-    WHERE s.time_id >= b.first_day - 2
-      AND s.time_id <  b.end_day + 2
-    GROUP BY s.time_id::date
+    WHERE s.time_id BETWEEN b.first_day - 2 AND b.last_day + 2
+    GROUP BY s.time_id
 ),
-full_calendar AS (
-    SELECT cd.sales_day,
-           DATE_TRUNC('week', cd.sales_day::timestamp)::date AS week_start,
-           EXTRACT(ISODOW FROM cd.sales_day)::integer AS iso_day,
-           COALESCE(ds.amount_sold, 0) AS amount_sold
-    FROM calendar_days AS cd
-    LEFT JOIN daily_sales AS ds ON ds.sales_day = cd.sales_day
+calendar_sales AS (
+    SELECT t.time_id,
+           t.day_name,
+           t.calendar_year,
+           t.calendar_week_number,
+           t.week_ending_day,
+           ds.amount_sold
+    FROM sh.times AS t
+    CROSS JOIN report_bounds AS b
+    LEFT JOIN daily_sales AS ds ON ds.time_id = t.time_id
+    WHERE t.time_id BETWEEN b.first_day - 2 AND b.last_day + 2
 ),
 sales_metrics AS (
-    SELECT sales_day,
+    SELECT time_id,
+           day_name,
+           calendar_year,
+           calendar_week_number,
            amount_sold,
            SUM(amount_sold) OVER (
-               PARTITION BY week_start ORDER BY sales_day
+               PARTITION BY week_ending_day ORDER BY time_id
                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
            ) AS cum_sum,
            -- Monday uses Sat/Sun/Mon/Tue; Friday uses Thu/Fri/Sat/Sun.
            -- Other days use the previous, current, and following dates.
-           CASE iso_day
-               WHEN 1 THEN AVG(amount_sold) OVER monday_frame
-               WHEN 5 THEN AVG(amount_sold) OVER friday_frame
+           CASE TRIM(day_name)
+               WHEN 'Monday' THEN AVG(amount_sold) OVER monday_frame
+               WHEN 'Friday' THEN AVG(amount_sold) OVER friday_frame
                ELSE AVG(amount_sold) OVER regular_frame
            END AS centered_3_day_avg
-    FROM full_calendar
+    FROM calendar_sales
     WINDOW monday_frame AS (
-               ORDER BY sales_day ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING
+               ORDER BY time_id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING
            ),
            friday_frame AS (
-               ORDER BY sales_day ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING
+               ORDER BY time_id ROWS BETWEEN 1 PRECEDING AND 2 FOLLOWING
            ),
            regular_frame AS (
-               ORDER BY sales_day ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+               ORDER BY time_id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
            )
 )
-SELECT EXTRACT(WEEK FROM sm.sales_day)::integer AS calendar_week_number,
-       sm.sales_day AS time_id,
-       TO_CHAR(sm.sales_day, 'FMDay') AS day_name,
-       ROUND(sm.amount_sold, 2) AS "AMOUNT_SOLD",
-       ROUND(sm.cum_sum, 2) AS "CUM_SUM",
+SELECT sm.calendar_week_number,
+       sm.time_id,
+       TRIM(sm.day_name) AS day_name,
+       ROUND(COALESCE(sm.amount_sold, 0), 2) AS "AMOUNT_SOLD",
+       ROUND(COALESCE(sm.cum_sum, 0), 2) AS "CUM_SUM",
        ROUND(sm.centered_3_day_avg, 2) AS "CENTERED_3_DAY_AVG"
 FROM sales_metrics AS sm
-CROSS JOIN report_bounds AS b
-WHERE sm.sales_day >= b.first_day
-  AND sm.sales_day <  b.end_day
-ORDER BY sm.sales_day;
+WHERE sm.calendar_year = 1999
+  AND sm.calendar_week_number BETWEEN 49 AND 51
+ORDER BY sm.time_id;
 
 -- Task 3. Compare three frame modes at one row per sales day and channel.
 -- Include late November so early December reports can use earlier sales.
